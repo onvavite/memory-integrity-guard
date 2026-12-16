@@ -1,8 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 44" role="img" aria-label="tests 14 passing, python stdlib only, zero dependencies, MIT license">
-  <g font-family="Verdana, sans-serif" font-size="13" font-weight="bold">
-    <rect x="0" y="4" width="170" height="36" rx="8" fill="#111827"/><text x="85" y="27" fill="#4ade80" text-anchor="middle">✓ 14 tests passing</text>
-    <rect x="182" y="4" width="190" height="36" rx="8" fill="#111827"/><text x="277" y="27" fill="#38bdf8" text-anchor="middle">🐍 Python stdlib only</text>
-    <rect x="384" y="4" width="170" height="36" rx="8" fill="#111827"/><text x="469" y="27" fill="#c084fc" text-anchor="middle">🛡️ zero dependencies</text>
-    <rect x="566" y="4" width="140" height="36" rx="8" fill="#111827"/><text x="636" y="27" fill="#facc15" text-anchor="middle">⚖️ MIT license</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 52" role="img" aria-labelledby="badges-title badges-desc">
+  <title id="badges-title">Project badges</title>
+  <desc id="badges-desc">59 tests passing. Python standard library only. Zero dependencies. MIT license.</desc>
+  <defs>
+    <linearGradient id="pill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#23233d"/><stop offset="0.5" stop-color="#12121f"/><stop offset="1" stop-color="#0b0b14"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f8fafc"/><stop offset="0.5" stop-color="#38bdf8"/><stop offset="1" stop-color="#7c3aed"/>
+    </linearGradient>
+    <filter id="pillShadow" x="-20%" y="-40%" width="140%" height="200%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <g font-family="Verdana, Geneva, sans-serif" font-size="15" font-weight="bold" text-anchor="middle" filter="url(#pillShadow)">
+    <g>
+      <rect x="3" y="6" width="182" height="40" rx="12" fill="url(#pill)" stroke="url(#edge)" stroke-width="1.4"/>
+      <rect x="10" y="10" width="168" height="13" rx="6" fill="#ffffff" opacity="0.08"/>
+      <text x="94" y="32" fill="#4ade80">&#10003; 59 tests passing</text>
+    </g>
+    <g>
+      <rect x="195" y="6" width="196" height="40" rx="12" fill="url(#pill)" stroke="url(#edge)" stroke-width="1.4"/>
+      <rect x="202" y="10" width="182" height="13" rx="6" fill="#ffffff" opacity="0.08"/>
+      <text x="293" y="32" fill="#38bdf8">Python stdlib only</text>
+    </g>
+    <g>
+      <rect x="401" y="6" width="188" height="40" rx="12" fill="url(#pill)" stroke="url(#edge)" stroke-width="1.4"/>
+      <rect x="408" y="10" width="174" height="13" rx="6" fill="#ffffff" opacity="0.08"/>
+      <text x="495" y="32" fill="#c084fc">Zero dependencies</text>
+    </g>
+    <g>
+      <rect x="599" y="6" width="158" height="40" rx="12" fill="url(#pill)" stroke="url(#edge)" stroke-width="1.4"/>
+      <rect x="606" y="10" width="144" height="13" rx="6" fill="#ffffff" opacity="0.08"/>
+      <text x="678" y="32" fill="#facc15">MIT license</text>
+    </g>
   </g>
 </svg>

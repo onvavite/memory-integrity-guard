@@ -1,0 +1,51 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    name: unittest (python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run the guard test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Smoke test the CLI on fictional files
+        run: |
+          python3 scripts/guard.py --root examples/fictional-agent --store /tmp/guard-vault snapshot --who ci --reason smoke --files AGENTS.md SOUL.md MEMORY.md USER.md IDENTITY.md
+          python3 scripts/guard.py --root examples/fictional-agent --store /tmp/guard-vault verify
+          python3 scripts/guard.py --root examples/fictional-agent --store /tmp/guard-vault watch-once
+
+      - name: Run the executable fictional walkthrough
+        run: bash examples/run_walkthrough.sh
+
+      - name: Guard rails on the repository itself
+        run: |
+          python3 -m py_compile scripts/guard.py tests/test_guard.py
+          if grep -rn "$(printf '\342\200\224')" --exclude-dir=.git .; then
+            echo "em dash found, use plain punctuation" >&2
+            exit 1
+          fi
