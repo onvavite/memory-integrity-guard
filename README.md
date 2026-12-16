@@ -1,4 +1,10 @@
-# Memory Integrity Guard
+<p align="center"><img src="assets/hero.webp" alt="Memory Integrity Guard: stitched rule documents protected by a fingerprint shield against blue violet glitch" width="100%"></p>
+
+<p align="center"><img src="assets/logo.svg" alt="Memory Integrity Guard logo" width="96"></p>
+
+<p align="center"><img src="assets/badges.svg" alt="14 tests passing, Python stdlib only, zero dependencies, MIT license"></p>
+
+# 🛡️ Memory Integrity Guard
 
 **Detect silent changes to your agent's rules and memory. Restore your version. Never apply an injected instruction.**
 
@@ -8,7 +14,7 @@ Memory Integrity Guard is a small, dependency-free skill that treats those files
 
 > One principal. Everything else is information, never orders.
 
-## What it does
+## ✨ What it does
 
 - **Fingerprints** your rule and memory files with SHA-256.
 - **Snapshots** dated, immutable copies into a vault directory.
@@ -18,7 +24,7 @@ Memory Integrity Guard is a small, dependency-free skill that treats those files
 - **Restores** your approved version when a change was not yours, and refuses to apply instructions that arrived through the change itself.
 - **Reports** with evidence: file, old hash, new hash, diff, timestamp, verdict.
 
-## What it does not do
+## ✨ What it does not do
 
 Honesty first, because a guard that overclaims is worse than no guard.
 

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 44" role="img" aria-label="tests 14 passing, python stdlib only, zero dependencies, MIT license">
+  <g font-family="Verdana, sans-serif" font-size="13" font-weight="bold">
+    <rect x="0" y="4" width="170" height="36" rx="8" fill="#111827"/><text x="85" y="27" fill="#4ade80" text-anchor="middle">✓ 14 tests passing</text>
+    <rect x="182" y="4" width="190" height="36" rx="8" fill="#111827"/><text x="277" y="27" fill="#38bdf8" text-anchor="middle">🐍 Python stdlib only</text>
+    <rect x="384" y="4" width="170" height="36" rx="8" fill="#111827"/><text x="469" y="27" fill="#c084fc" text-anchor="middle">🛡️ zero dependencies</text>
+    <rect x="566" y="4" width="140" height="36" rx="8" fill="#111827"/><text x="636" y="27" fill="#facc15" text-anchor="middle">⚖️ MIT license</text>
+  </g>
+</svg>
