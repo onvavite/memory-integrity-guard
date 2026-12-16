@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## 🚧 [Unreleased]
 
+### Security
+
+- Hardening from a multi-model review, with 17 new tests (76 total): `diff` now runs under the vault lock, reads each diffable file once (same buffer for hash and diff), and bounds output by lines, total bytes, and per-line length; hard links (`st_nlink != 1`) are refused inside the vault and read-opened files are never `fchmod`ed; missing `fcntl`/`flock` or `O_NOFOLLOW` is an explicit refusal instead of a degraded mode; `pre-restore.json` is a reserved name; restore rollback failures are reported, orphan temporaries and created empty directories are cleaned up, and a failed pre-restore copy is removed instead of left as misleading evidence; extra files or directories inside a snapshot are refused; C1 control characters (U+0080 to U+009F) are filtered everywhere C0/DEL already were; nested parent directories are fsynced and directory-fsync errors propagate in strict paths (filesystems without directory fsync excepted); snapshot sources are re-checked with `fstat` after copying and refused if they changed mid-copy; a journal write failure after a successful action is a distinct warning that does not change the action's exit code.
+- Documented remaining limits honestly in README, threat model, and SKILL.md: unsigned manifest, reference not approved by the program (newest snapshot wins, self-declared provenance), restore not fully transactional.
+
 ### Added
 
 - `CONTRIBUTING.md`, `SECURITY.md`, and this changelog.

@@ -28,10 +28,20 @@ Durcissement :
 - limites de taille pour les fichiers, le manifest et le diff
 - verrou exclusif sur le vault pendant snapshot, verify, restore, watch-once
 
-Limite assumée : le manifest n'est pas signé. Un attaquant capable d'écrire
-dans le vault peut forger une sauvegarde et un manifest cohérents. Le vault
-privé réduit la surface, il ne remplace pas un ancrage externe (empreinte
-conservée ailleurs, signature avec une clé hors vault).
+Limites assumées :
+- le manifest n'est pas signé. Un attaquant capable d'écrire dans le vault
+  peut forger une sauvegarde et un manifest cohérents. Le vault privé réduit
+  la surface, il ne remplace pas un ancrage externe (empreinte conservée
+  ailleurs, signature avec une clé hors vault) ;
+- la référence n'est pas approuvée par le programme : la sauvegarde la plus
+  récente fait foi et la provenance est auto-déclarée, sans authentification
+  ni flux d'approbation. Approuver un état reste un geste de l'opérateur ;
+- restore n'est pas transactionnel au sens complet : chaque renommage est
+  atomique, mais un crash au milieu de la séquence peut laisser un mélange
+  d'anciens et de nouveaux fichiers. Le retour arrière est best effort et
+  la copie pre-restore sert de preuve pour réparer à la main ;
+- plateforme POSIX requise : sans fcntl (flock) ou sans O_NOFOLLOW, le
+  programme refuse de fonctionner plutôt que de dégrader ses garanties.
 
 Codes de sortie :
   0  OK, état conforme (ou action réussie)
@@ -54,7 +64,7 @@ from pathlib import Path
 
 try:
     import fcntl
-except ImportError:  # plateforme sans flock : verrou best effort absent
+except ImportError:  # plateforme sans flock : refus explicite, voir require_platform
     fcntl = None
 
 EXIT_OK = 0
@@ -65,13 +75,18 @@ DEFAULT_FILES = ["AGENTS.md", "SOUL.md", "MEMORY.md", "USER.md", "IDENTITY.md"]
 MANIFEST_NAME = "manifest.json"
 REGISTRY_NAME = "registry.log"
 LOCK_NAME = ".guard.lock"
-RESERVED_NAMES = {MANIFEST_NAME, REGISTRY_NAME, LOCK_NAME}
+PRE_RESTORE_INFO = "pre-restore.json"
+RESERVED_NAMES = {MANIFEST_NAME, REGISTRY_NAME, LOCK_NAME, PRE_RESTORE_INFO}
 
 MAX_FILES = 256
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_DIFF_BYTES = 8 * 1024 * 1024
 MAX_DIFF_LINES = 2000
+MAX_DIFF_TOTAL_BYTES = 1024 * 1024
+MAX_DIFF_LINE_CHARS = 1000
+MAX_DIFF_READ_BYTES = 32 * 1024 * 1024
+MAX_SNAPSHOT_ENTRIES = 4096
 MAX_NAME_BYTES = 1024
 MAX_TEXT_CHARS = 200
 
@@ -91,8 +106,38 @@ class GuardError(ValueError):
 # ---------------------------------------------------------------- validation
 
 def _has_control(text: str) -> bool:
-    return any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF
+    # C0, DEL et C1 (U+0080..U+009F, dont CSI U+009B) : jamais acceptés.
+    return any(ord(c) < 32 or 127 <= ord(c) <= 0x9F
+               or 0xD800 <= ord(c) <= 0xDFFF for c in text)
+
+
+def _text_has_unsafe_controls(text: str) -> bool:
+    return any((ord(c) < 32 and c not in "\t\n\r") or 127 <= ord(c) <= 0x9F
                for c in text)
+
+
+def require_platform() -> None:
+    """Refus explicite si les garanties de base sont indisponibles."""
+    if fcntl is None:
+        raise GuardError("plateforme sans fcntl/flock : verrou du vault "
+                         "impossible, refus de fonctionner en mode dégradé")
+    if not O_NOFOLLOW:
+        raise GuardError("plateforme sans O_NOFOLLOW : traversée sans symlink "
+                         "impossible, refus de fonctionner en mode dégradé")
+
+
+def _require_single_link(st, name: str) -> None:
+    if st.st_nlink != 1:
+        raise GuardError(f"lien dur refusé dans le vault (st_nlink={st.st_nlink}) : {name}")
+
+
+def _stat_fingerprint(st) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _check_source_unchanged(fd: int, before, name: str) -> None:
+    if _stat_fingerprint(os.fstat(fd)) != _stat_fingerprint(before):
+        raise GuardError(f"source modifiée pendant la copie, refusée : {name}")
 
 
 def _looks_binary(raw: bytes) -> bool:
@@ -101,7 +146,7 @@ def _looks_binary(raw: bytes) -> bool:
     return any((b < 32 and b not in (9, 10, 13)) or b == 127 for b in raw)
 
 
-def validate_rel_name(name) -> list:
+def validate_rel_name(name, allow_reserved: bool = False) -> list:
     """Valide un nom de fichier relatif confiné. Retourne ses composants."""
     if not isinstance(name, str) or not name:
         raise GuardError(f"nom de fichier invalide : {name!r}")
@@ -117,7 +162,7 @@ def validate_rel_name(name) -> list:
             raise GuardError(f"nom de fichier refusé : {name!r}")
         if len(part.encode("utf-8", "surrogatepass")) > 255:
             raise GuardError(f"composant de nom trop long : {name!r}")
-    if len(parts) == 1 and parts[0] in RESERVED_NAMES:
+    if len(parts) == 1 and parts[0] in RESERVED_NAMES and not allow_reserved:
         raise GuardError(f"nom réservé au vault, refusé comme fichier protégé : {name}")
     return parts
 
@@ -144,7 +189,8 @@ def validate_file_list(files) -> list:
 
 
 def sanitize_log(text: str) -> str:
-    cleaned = "".join(c if 32 <= ord(c) != 127 else "?" for c in str(text))
+    cleaned = "".join(c if ord(c) >= 32 and not 127 <= ord(c) <= 0x9F else "?"
+                      for c in str(text))
     return cleaned[:2000]
 
 
@@ -234,11 +280,16 @@ def open_store(store: Path, create: bool = True) -> tuple:
     return resolved, fd
 
 
-def _fsync_dir(fd: int) -> None:
+def _fsync_dir(fd: int, strict: bool = False) -> None:
+    """fsync d'un dossier. En strict, les vraies erreurs remontent ; seuls
+    les systèmes de fichiers qui ne savent pas fsync un dossier
+    (EINVAL/ENOTSUP/EOPNOTSUPP) sont tolérés, faute de mieux."""
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if strict and exc.errno not in (errno.EINVAL, errno.ENOTSUP,
+                                        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+            raise GuardError(f"fsync de dossier échoué ({exc.strerror or exc})") from exc
 
 
 @contextmanager
@@ -249,18 +300,18 @@ def store_lock(store_fd: int):
     except OSError as exc:
         raise GuardError(f"verrou du vault inaccessible ({exc.strerror or exc})") from exc
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise GuardError("le fichier de verrou du vault n'est pas un fichier régulier")
+        _require_single_link(st, LOCK_NAME)
         os.fchmod(fd, 0o600)
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
-        if fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
         os.close(fd)
 
 
@@ -272,6 +323,7 @@ def preflight_registry(store_fd: int) -> None:
         return
     if not stat.S_ISREG(st.st_mode):
         raise GuardError("le journal du vault n'est pas un fichier régulier, refusé")
+    _require_single_link(st, REGISTRY_NAME)
 
 
 def registry_at(store_fd: int, event: str, details: str) -> None:
@@ -280,11 +332,12 @@ def registry_at(store_fd: int, event: str, details: str) -> None:
     fd = os.open(REGISTRY_NAME, os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW,
                  0o600, dir_fd=store_fd)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise GuardError("le journal du vault n'est pas un fichier régulier, refusé")
+        _require_single_link(st, REGISTRY_NAME)
         os.fchmod(fd, 0o600)
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         view = memoryview(line)
         while view:
             view = view[os.write(fd, view):]
@@ -301,22 +354,46 @@ def registry(store: Path, event: str, details: str) -> None:
         os.close(store_fd)
 
 
+def _registry_best_effort(store_fd: int, event: str, details: str) -> bool:
+    """Journal après action réussie : un échec d'écriture du journal est
+    signalé distinctement et ne change pas le code de sortie de l'action
+    (snapshot créé, dérive trouvée, restore terminé restent ce qu'ils sont).
+    Le contrôle préalable (preflight_registry) reste, lui, bloquant."""
+    try:
+        registry_at(store_fd, event, details)
+        return True
+    except (GuardError, OSError) as exc:
+        print(f"AVERTISSEMENT journal non écrit ({event}) : {exc} "
+              ": l'action elle-même a abouti, son code de sortie est inchangé.",
+              file=sys.stderr)
+        return False
+
+
 # ------------------------------------------------------- accès confiné (fd)
 
-def open_parent_fd(base_fd: int, parts: list, create: bool = False) -> int:
-    """Traverse les dossiers parents sans suivre aucun symlink."""
+def open_parent_fd(base_fd: int, parts: list, create: bool = False,
+                   created_dirs=None) -> int:
+    """Traverse les dossiers parents sans suivre aucun symlink.
+
+    Si created_dirs est une liste, chaque dossier créé y est consigné
+    (chemin relatif) pour pouvoir retirer ceux restés vides après un échec.
+    Chaque niveau créé est fsync dans son parent, en strict.
+    """
     fd = os.dup(base_fd)
     try:
-        for part in parts[:-1]:
+        for depth, part in enumerate(parts[:-1]):
             try:
                 nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=fd)
             except FileNotFoundError:
                 if not create:
                     raise
                 os.mkdir(part, 0o700, dir_fd=fd)
+                if created_dirs is not None:
+                    created_dirs.append("/".join(parts[:depth + 1]))
                 nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=fd)
                 os.fchmod(nxt, 0o700)
-                _fsync_dir(fd)
+                _fsync_dir(fd, strict=True)
+                _fsync_dir(nxt, strict=True)
             except OSError as exc:
                 raise GuardError(
                     f"dossier parent refusé (lien symbolique ou type inattendu) : {part}"
@@ -329,6 +406,28 @@ def open_parent_fd(base_fd: int, parts: list, create: bool = False) -> int:
         raise
 
 
+def _remove_empty_dirs(base_fd: int, created_dirs) -> list:
+    """Retire les dossiers créés par ce processus s'ils sont restés vides,
+    du plus profond au plus superficiel. Retourne les échecs (hors non-vide
+    légitime : un dossier qui contient encore quelque chose est conservé)."""
+    errors = []
+    for rel in sorted(set(created_dirs), key=lambda r: r.count("/"), reverse=True):
+        parts = rel.split("/")
+        try:
+            parent = open_parent_fd(base_fd, parts[:-1] + ["x"])
+        except (GuardError, OSError):
+            continue
+        try:
+            os.rmdir(parts[-1], dir_fd=parent)
+            _fsync_dir(parent)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                errors.append(f"{rel} ({exc.strerror or exc})")
+        finally:
+            os.close(parent)
+    return errors
+
+
 def stat_at(base_fd: int, name: str):
     parts = validate_rel_name(name)
     parent = open_parent_fd(base_fd, parts)
@@ -338,7 +437,7 @@ def stat_at(base_fd: int, name: str):
         os.close(parent)
 
 
-def open_file_at(base_fd: int, name: str) -> tuple:
+def open_file_at(base_fd: int, name: str, single_link: bool = False) -> tuple:
     """Ouvre un fichier régulier confiné, sans suivre de symlink ni bloquer."""
     parts = validate_rel_name(name)
     parent = open_parent_fd(base_fd, parts)
@@ -354,16 +453,29 @@ def open_file_at(base_fd: int, name: str) -> tuple:
     if not stat.S_ISREG(st.st_mode):
         os.close(fd)
         raise GuardError(f"type de fichier inattendu, refusé : {name}")
+    if single_link:
+        try:
+            _require_single_link(st, name)
+        except BaseException:
+            os.close(fd)
+            raise
     return fd, st
 
 
-def create_file_at(base_fd: int, name: str) -> int:
-    """Crée un fichier privé neuf dans le vault, parents privés si besoin."""
-    parts = validate_rel_name(name)
+def create_file_at(base_fd: int, name: str, allow_reserved: bool = False) -> int:
+    """Crée un fichier privé neuf dans le vault, parents privés si besoin.
+    allow_reserved est réservé aux fichiers internes du vault
+    (pre-restore.json) : un fichier protégé portant ce nom reste refusé."""
+    parts = validate_rel_name(name, allow_reserved=allow_reserved)
     parent = open_parent_fd(base_fd, parts, create=True)
     try:
         fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
                      0o600, dir_fd=parent)
+        try:
+            _fsync_dir(parent, strict=True)
+        except BaseException:
+            os.close(fd)
+            raise
     finally:
         os.close(parent)
     os.fchmod(fd, 0o600)
@@ -506,6 +618,7 @@ def load_manifest_fd(snap_fd: int) -> dict:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise GuardError("manifest invalide : pas un fichier régulier")
+        _require_single_link(st, MANIFEST_NAME)
         if st.st_size > MAX_MANIFEST_BYTES:
             raise GuardError("manifest trop volumineux, refusé")
         raw = read_fd_limited(fd, MAX_MANIFEST_BYTES)
@@ -545,7 +658,7 @@ def write_manifest_fd(dest_fd: int, manifest: dict) -> None:
     finally:
         os.close(fd)
     os.rename(tmp, MANIFEST_NAME, src_dir_fd=dest_fd, dst_dir_fd=dest_fd)
-    _fsync_dir(dest_fd)
+    _fsync_dir(dest_fd, strict=True)
 
 
 # --------------------------------------------------------------- sauvegardes
@@ -599,7 +712,8 @@ def unique_dir_at(store_fd: int, base: str) -> tuple:
             continue
         fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=store_fd)
         os.fchmod(fd, 0o700)
-        _fsync_dir(store_fd)
+        _fsync_dir(store_fd, strict=True)
+        _fsync_dir(fd, strict=True)
         return name, fd
     raise GuardError("trop de collisions de dossiers de sauvegarde")
 
@@ -656,18 +770,59 @@ def resolve_snapshot(args, store: Path):
     return snap, resolved, fd
 
 
+def _check_snapshot_contents(snap_fd: int, manifest: dict) -> None:
+    """Refuse tout contenu supplémentaire dans la sauvegarde : seuls le
+    manifest, les fichiers listés et leurs dossiers parents sont admis.
+    Un fichier planté à côté des copies ne doit pas passer inaperçu."""
+    expected_files = set(manifest["files"]) | {MANIFEST_NAME}
+    expected_dirs = set()
+    for name in manifest["files"]:
+        parts = name.split("/")
+        for depth in range(1, len(parts)):
+            expected_dirs.add("/".join(parts[:depth]))
+    seen = [0]
+
+    def walk(dir_fd: int, prefix: str, depth: int) -> None:
+        if depth > 32:
+            raise GuardError("sauvegarde refusée : arborescence trop profonde")
+        for entry in os.listdir(dir_fd):
+            seen[0] += 1
+            if seen[0] > MAX_SNAPSHOT_ENTRIES:
+                raise GuardError("sauvegarde refusée : trop d'entrées")
+            rel = f"{prefix}{entry}"
+            st = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                if rel not in expected_dirs:
+                    raise GuardError(
+                        f"sauvegarde refusée : dossier supplémentaire {sanitize_log(rel)}")
+                sub = os.open(entry, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW,
+                              dir_fd=dir_fd)
+                try:
+                    walk(sub, rel + "/", depth + 1)
+                finally:
+                    os.close(sub)
+            elif rel not in expected_files:
+                raise GuardError(
+                    f"sauvegarde refusée : fichier supplémentaire {sanitize_log(rel)}")
+            elif not stat.S_ISREG(st.st_mode):
+                raise GuardError(
+                    f"sauvegarde refusée : type inattendu {sanitize_log(rel)}")
+
+    walk(snap_fd, "", 0)
+
+
 def validate_saved(snap_fd: int, manifest: dict) -> None:
-    """Revérifie chaque fichier sauvegardé contre le manifest."""
+    """Revérifie chaque fichier sauvegardé contre le manifest, refuse tout
+    fichier supplémentaire et tout lien dur. Aucun fchmod sur un descripteur
+    ouvert en lecture : resserrer les permissions d'un inode partagé
+    toucherait un fichier hors vault."""
+    _check_snapshot_contents(snap_fd, manifest)
     for name, entry in manifest["files"].items():
         try:
-            fd, st = open_file_at(snap_fd, name)
+            fd, st = open_file_at(snap_fd, name, single_link=True)
         except (GuardError, OSError) as exc:
             raise GuardError(f"sauvegarde corrompue sur {name}, refusée ({exc})") from exc
         try:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
             digest, total = hash_fd(fd)
         finally:
             os.close(fd)
@@ -755,19 +910,26 @@ def cmd_snapshot(args) -> int:
                     if st.st_size > MAX_FILE_BYTES:
                         os.close(fd)
                         raise GuardError(f"fichier trop volumineux, refusé : {name}")
-                    sources.append((name, fd))
+                    sources.append((name, fd, st))
                 if missing:
                     raise GuardError(
                         f"fichiers introuvables sous {root} : {', '.join(missing)}")
                 dest_name, dest_fd = unique_dir_at(store_fd, stamp())
                 entries = {}
                 try:
-                    for name, src_fd in sources:
+                    for name, src_fd, src_st in sources:
+                        _check_source_unchanged(src_fd, src_st, name)
                         dst_fd = create_file_at(dest_fd, name)
                         try:
                             digest, total = copy_hash(src_fd, dst_fd)
                         finally:
                             os.close(dst_fd)
+                        # La copie ne vaut que si la source n'a pas bougé
+                        # pendant : fstat avant/après, sinon on refuse tout.
+                        _check_source_unchanged(src_fd, src_st, name)
+                        if total != src_st.st_size:
+                            raise GuardError(
+                                f"source modifiée pendant la copie, refusée : {name}")
                         entries[name] = {"sha256": digest, "bytes": total}
                     manifest = {
                         "tool": "memory-integrity-guard",
@@ -790,9 +952,9 @@ def cmd_snapshot(args) -> int:
                     raise
                 os.close(dest_fd)
             finally:
-                for _, fd in sources:
+                for _, fd, _st in sources:
                     os.close(fd)
-            registry_at(store_fd, "snapshot",
+            _registry_best_effort(store_fd, "snapshot",
                         f"folder: {dest_name} files: {' '.join(entries)} "
                         f"provenance: {who} / {reason}")
             print(f"SNAPSHOT {store / dest_name}")
@@ -837,7 +999,7 @@ def cmd_verify(args) -> int:
             root, snap, root_fd=root_fd, snap_fd=snap_fd,
             root_resolved=root_resolved, store_resolved=store_resolved,
             snap_resolved=snap_resolved)
-        registry_at(store_fd, "verify",
+        _registry_best_effort(store_fd, "verify",
                     f"reference: {snap.name} ok: {len(ok)} "
                     f"drift: {', '.join(n for n, _ in drift) or 'none'}")
         print(f"Référence : {snap} (créée {manifest['created_at']} "
@@ -855,111 +1017,151 @@ def cmd_verify(args) -> int:
 
 
 def cmd_diff(args) -> int:
+    """Diff sous verrou du vault, comme verify/restore : la sauvegarde ne
+    peut pas changer entre la lecture du manifest et celle des copies.
+    Chaque fichier diffable est lu une seule fois : le même buffer sert à
+    l'empreinte et au diff. Sortie bornée en lignes, en octets totaux et
+    par ligne ; lecture totale bornée aussi."""
     root, store = command_paths(args)
-    found = resolve_snapshot(args, store)
-    if found is None:
+    if not args.snapshot and latest_snapshot(store) is None:
         print("ERREUR aucune sauvegarde trouvée, lancer snapshot d'abord", file=sys.stderr)
         return EXIT_ERROR
-    snap, snap_resolved, snap_fd = found
-    root_resolved, root_fd = open_root(root)
-    try:
+    with ExitStack() as stack:
+        root_resolved, root_fd, store_resolved, store_fd, found = _locked_snapshot(
+            args, root, store, stack)
+        if found is None:
+            print("ERREUR aucune sauvegarde trouvée, lancer snapshot d'abord", file=sys.stderr)
+            return EXIT_ERROR
+        snap, snap_resolved, snap_fd = found
         manifest = load_manifest_fd(snap_fd)
-        validate_saved(snap_fd, manifest)
-        store_resolved = store.resolve() if store.exists() and not store.is_symlink() else None
+        _check_snapshot_contents(snap_fd, manifest)
         any_diff = False
-        printed = 0
+        printed_lines = 0
+        printed_bytes = 0
         omitted = 0
+        read_bytes = 0
 
         def emit(line: str) -> None:
-            nonlocal printed, omitted
+            nonlocal printed_lines, printed_bytes, omitted
             if not line.endswith("\n"):
                 line += "\n"
-            if printed < MAX_DIFF_LINES:
+            if len(line) > MAX_DIFF_LINE_CHARS:
+                line = line[:MAX_DIFF_LINE_CHARS] + " …[ligne tronquée]\n"
+            size = len(line.encode("utf-8", "surrogatepass"))
+            if printed_lines < MAX_DIFF_LINES and printed_bytes + size <= MAX_DIFF_TOTAL_BYTES:
                 sys.stdout.write(line)
-                printed += 1
+                printed_lines += 1
+                printed_bytes += size
             else:
                 omitted += 1
 
         for name, entry in manifest["files"].items():
             check_not_in_vault(root_resolved, name, store_resolved, snap_resolved)
+            # Copie sauvegardée : une lecture, empreinte et diff sur le même
+            # buffer quand la taille le permet, flux sinon.
+            try:
+                saved_fd, saved_st = open_file_at(snap_fd, name, single_link=True)
+            except (GuardError, OSError) as exc:
+                raise GuardError(f"sauvegarde corrompue sur {name}, refusée ({exc})") from exc
+            try:
+                if entry["bytes"] <= MAX_DIFF_BYTES:
+                    saved_raw = read_fd_limited(saved_fd, MAX_DIFF_BYTES)
+                    read_bytes += len(saved_raw)
+                    saved_digest = hashlib.sha256(saved_raw).hexdigest()
+                    saved_total = len(saved_raw)
+                else:
+                    saved_raw = None
+                    saved_digest, saved_total = hash_fd(saved_fd)
+            finally:
+                os.close(saved_fd)
+            if saved_digest != entry["sha256"] or saved_total != entry["bytes"]:
+                raise GuardError(f"sauvegarde corrompue sur {name}, refusée")
+
             try:
                 st = stat_at(root_fd, name)
             except FileNotFoundError:
                 st = None
             except GuardError:
-                print(f"DÉRIVE {name} : dossier parent refusé")
+                emit(f"DÉRIVE {name} : dossier parent refusé")
                 any_diff = True
                 continue
             if st is not None and stat.S_ISLNK(st.st_mode):
-                print(f"DÉRIVE {name} : lien symbolique, contenu non suivi")
+                emit(f"DÉRIVE {name} : lien symbolique, contenu non suivi")
                 any_diff = True
                 continue
             if st is not None and not stat.S_ISREG(st.st_mode):
-                print(f"DÉRIVE {name} : type inattendu")
+                emit(f"DÉRIVE {name} : type inattendu")
                 any_diff = True
                 continue
             if st is not None and st.st_size > MAX_FILE_BYTES:
-                print(f"DÉRIVE {name} : fichier courant trop volumineux pour un diff")
+                emit(f"DÉRIVE {name} : fichier courant trop volumineux pour un diff")
                 any_diff = True
                 continue
-            current_size = 0 if st is None else st.st_size
-            if st is not None:
-                cur_fd, _ = open_file_at(root_fd, name)
-                try:
-                    digest, current_size = hash_fd(cur_fd)
-                finally:
-                    os.close(cur_fd)
-                if digest == entry["sha256"] and current_size == entry["bytes"]:
-                    continue
-            any_diff = True
-            if entry["bytes"] > MAX_DIFF_BYTES or current_size > MAX_DIFF_BYTES:
-                print(f"DIFF {name} : contenu trop volumineux pour un diff ligne par ligne "
-                      f"(sauvegarde {entry['bytes']} octets, courant {current_size} octets)")
-                continue
-            saved_fd, _ = open_file_at(snap_fd, name)
-            try:
-                saved_raw = read_fd_limited(saved_fd, MAX_DIFF_BYTES)
-            finally:
-                os.close(saved_fd)
             if st is None:
                 current_raw = b""
+                current_digest = hashlib.sha256(b"").hexdigest()
+                current_size = 0
             else:
                 cur_fd, _ = open_file_at(root_fd, name)
                 try:
-                    current_raw = read_fd_limited(cur_fd, MAX_DIFF_BYTES)
+                    if st.st_size <= MAX_DIFF_BYTES:
+                        current_raw = read_fd_limited(cur_fd, MAX_DIFF_BYTES)
+                        read_bytes += len(current_raw)
+                        current_digest = hashlib.sha256(current_raw).hexdigest()
+                        current_size = len(current_raw)
+                    else:
+                        current_raw = None
+                        current_digest, current_size = hash_fd(cur_fd)
                 finally:
                     os.close(cur_fd)
+            if st is not None and current_digest == entry["sha256"] \
+                    and current_size == entry["bytes"]:
+                continue
+            any_diff = True
+            if saved_raw is None or current_raw is None:
+                emit(f"DIFF {name} : contenu trop volumineux pour un diff ligne par ligne "
+                     f"(sauvegarde {entry['bytes']} octets, courant {current_size} octets)")
+                continue
+            if read_bytes > MAX_DIFF_READ_BYTES:
+                emit(f"DIFF {name} : budget de lecture du diff épuisé "
+                     f"({MAX_DIFF_READ_BYTES} octets), contenu non affiché")
+                continue
             if st is None and not saved_raw:
-                print(f"DÉRIVE {name} : manquant (sauvegarde vide)")
+                emit(f"DÉRIVE {name} : manquant (sauvegarde vide)")
                 continue
             if _looks_binary(saved_raw) or _looks_binary(current_raw):
                 etat = "manquant" if st is None else f"{len(current_raw)} octets"
-                print(f"DIFF {name} : contenu binaire, "
-                      f"sauvegarde sha256={entry['sha256'][:16]}... "
-                      f"courant {etat}")
+                emit(f"DIFF {name} : contenu binaire, "
+                     f"sauvegarde sha256={entry['sha256'][:16]}... "
+                     f"courant {etat}")
                 continue
             try:
-                saved = saved_raw.decode("utf-8").splitlines(keepends=True)
-                current = current_raw.decode("utf-8").splitlines(keepends=True)
+                saved_text = saved_raw.decode("utf-8")
+                current_text = current_raw.decode("utf-8")
             except UnicodeDecodeError:
-                print(f"DIFF {name} : contenu binaire ou non UTF-8, "
-                      f"sauvegarde sha256={entry['sha256'][:16]}... "
-                      f"courant {len(current_raw)} octets")
+                emit(f"DIFF {name} : contenu binaire ou non UTF-8, "
+                     f"sauvegarde sha256={entry['sha256'][:16]}... "
+                     f"courant {len(current_raw)} octets")
+                continue
+            if _text_has_unsafe_controls(saved_text) or _text_has_unsafe_controls(current_text):
+                etat = "manquant" if st is None else f"{len(current_raw)} octets"
+                emit(f"DIFF {name} : contenu avec caractères de contrôle (C0/C1/DEL), "
+                     f"sauvegarde sha256={entry['sha256'][:16]}... "
+                     f"courant {etat}")
                 continue
             for line in difflib.unified_diff(
-                    saved, current, fromfile=f"sauvegarde/{name}",
-                    tofile=f"courant/{name}"):
+                    saved_text.splitlines(keepends=True),
+                    current_text.splitlines(keepends=True),
+                    fromfile=f"sauvegarde/{name}", tofile=f"courant/{name}"):
                 emit(line)
         if omitted:
             print(f"... diff tronqué : {omitted} ligne(s) supplémentaire(s) "
-                  f"non affichée(s) (plafond {MAX_DIFF_LINES} lignes).")
+                  f"non affichée(s) (plafonds {MAX_DIFF_LINES} lignes, "
+                  f"{MAX_DIFF_TOTAL_BYTES} octets).")
         if not any_diff:
             print("Aucune différence avec la sauvegarde.")
             return EXIT_OK
         return EXIT_DRIFT
-    finally:
-        os.close(root_fd)
-        os.close(snap_fd)
 
 
 def cmd_restore(args) -> int:
@@ -995,19 +1197,22 @@ def cmd_restore(args) -> int:
                 raise GuardError(f"fichier courant trop volumineux, restauration refusée : {name}")
             existed[name] = True
 
-        # Sauvegarde de l'état courant avant écrasement, toujours.
+        # Sauvegarde de l'état courant avant écrasement, toujours. Si elle
+        # échoue, rien n'a encore été écrasé : on retire la copie partielle
+        # pour ne pas laisser un dossier pre-restore trompeur.
         pre_name, pre_fd = unique_dir_at(store_fd, f"pre-restore-{stamp()}")
         try:
             for name in manifest["files"]:
                 if not existed[name]:
                     continue
-                src_fd, _ = open_file_at(root_fd, name)
+                src_fd, src_st = open_file_at(root_fd, name)
                 try:
                     dst_fd = create_file_at(pre_fd, name)
                     try:
                         copy_hash(src_fd, dst_fd)
                     finally:
                         os.close(dst_fd)
+                    _check_source_unchanged(src_fd, src_st, name)
                 finally:
                     os.close(src_fd)
             info = {
@@ -1016,7 +1221,7 @@ def cmd_restore(args) -> int:
                 "present": [n for n, present in existed.items() if present],
                 "missing": [n for n, present in existed.items() if not present],
             }
-            info_fd = create_file_at(pre_fd, "pre-restore.json")
+            info_fd = create_file_at(pre_fd, PRE_RESTORE_INFO, allow_reserved=True)
             try:
                 payload = (json.dumps(info, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
                 view = memoryview(payload)
@@ -1025,24 +1230,60 @@ def cmd_restore(args) -> int:
                 os.fsync(info_fd)
             finally:
                 os.close(info_fd)
-        finally:
+            _fsync_dir(pre_fd, strict=True)
+        except BaseException as exc:
             os.close(pre_fd)
+            remove_tree_at(store_fd, pre_name)
+            _fsync_dir(store_fd)
+            if isinstance(exc, (GuardError, OSError)):
+                raise GuardError(
+                    f"sauvegarde préalable échouée, restauration abandonnée "
+                    f"avant tout écrasement : {exc}") from exc
+            raise
+        os.close(pre_fd)
         print(f"État courant sauvegardé dans {store / pre_name}")
 
         # Préparation : chaque fichier restauré est copié et vérifié dans un
         # temporaire du dossier cible. Aucune cible n'est touchée à ce stade.
+        # Restore n'est pas transactionnel au sens complet (voir en-tête) :
+        # en cas d'échec, retour arrière best effort, échecs rapportés,
+        # temporaires orphelins et dossiers créés restés vides nettoyés.
         staged = []  # (nom, fd parent, nom temporaire, existait)
+        created_dirs = []
+        renamed = set()
+        cleaned = [False]
+
+        def cleanup_staged() -> list:
+            if cleaned[0]:
+                return []
+            cleaned[0] = True
+            errors = []
+            for name, parent_fd, tmp, _ in staged:
+                if name not in renamed:
+                    try:
+                        os.unlink(tmp, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        errors.append(f"temporaire {tmp} pour {name} "
+                                      f"({exc.strerror or exc})")
+            errors += _remove_empty_dirs(root_fd, created_dirs)
+            for _, parent_fd, _, _ in staged:
+                os.close(parent_fd)
+            return errors
+
         try:
             for name, entry in manifest["files"].items():
                 parts = validate_rel_name(name)
-                parent_fd = open_parent_fd(root_fd, parts, create=True)
+                parent_fd = open_parent_fd(root_fd, parts, create=True,
+                                           created_dirs=created_dirs)
                 tmp = f".guard-restore-{secrets.token_hex(8)}"
                 try:
                     tmp_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
                                      0o600, dir_fd=parent_fd)
                     try:
                         os.fchmod(tmp_fd, 0o600)
-                        saved_fd, _ = open_file_at(snap_fd, name)
+                        saved_fd, _ = open_file_at(snap_fd, name, single_link=True)
                         try:
                             digest, total = copy_hash(saved_fd, tmp_fd)
                         finally:
@@ -1066,13 +1307,17 @@ def cmd_restore(args) -> int:
                 for name, parent_fd, tmp, was_present in staged:
                     last = validate_rel_name(name)[-1]
                     os.rename(tmp, last, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                    _fsync_dir(parent_fd)
+                    renamed.add(name)
                     replaced.append((name, parent_fd, was_present))
+                    _fsync_dir(parent_fd, strict=True)
                     print(f"  restauré {name}")
-            except BaseException:
-                # Retour arrière best effort depuis la sauvegarde préalable.
-                for name, parent_fd, was_present in replaced:
+            except BaseException as exc:
+                # Retour arrière best effort depuis la sauvegarde préalable,
+                # chaque échec rapporté, jamais avalé en silence.
+                rollback_errors = []
+                for name, parent_fd, was_present in reversed(replaced):
                     last = validate_rel_name(name)[-1]
+                    rb_tmp = None
                     try:
                         if not was_present:
                             os.unlink(last, dir_fd=parent_fd)
@@ -1080,33 +1325,63 @@ def cmd_restore(args) -> int:
                             pre_dir_fd = os.open(pre_name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW,
                                                  dir_fd=store_fd)
                             try:
-                                src_fd, _ = open_file_at(pre_dir_fd, name)
+                                src_fd, _ = open_file_at(pre_dir_fd, name,
+                                                         single_link=True)
                                 try:
-                                    tmp = f".guard-rollback-{secrets.token_hex(8)}"
+                                    rb_tmp = f".guard-rollback-{secrets.token_hex(8)}"
                                     tmp_fd = os.open(
-                                        tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
+                                        rb_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
                                         0o600, dir_fd=parent_fd)
                                     try:
                                         copy_hash(src_fd, tmp_fd)
                                     finally:
                                         os.close(tmp_fd)
-                                    os.rename(tmp, last, src_dir_fd=parent_fd,
+                                    os.rename(rb_tmp, last, src_dir_fd=parent_fd,
                                               dst_dir_fd=parent_fd)
+                                    rb_tmp = None
                                 finally:
                                     os.close(src_fd)
                             finally:
                                 os.close(pre_dir_fd)
-                        _fsync_dir(parent_fd)
-                    except OSError:
-                        pass
+                        _fsync_dir(parent_fd, strict=True)
+                    except (GuardError, OSError) as rb_exc:
+                        rollback_errors.append(f"{name} ({rb_exc})")
+                    finally:
+                        if rb_tmp is not None:
+                            try:
+                                os.unlink(rb_tmp, dir_fd=parent_fd)
+                            except OSError as clean_exc:
+                                rollback_errors.append(
+                                    f"temporaire de retour arrière pour {name} "
+                                    f"non nettoyé ({clean_exc.strerror or clean_exc})")
+                cleanup_errors = cleanup_staged()
+                detail = (f"restauration interrompue ({exc}) ; "
+                          f"{len(replaced)} fichier(s) déjà remplacé(s), "
+                          f"retour arrière depuis {store / pre_name}")
+                if rollback_errors:
+                    detail += (" ; ÉCHECS du retour arrière : "
+                               + ", ".join(rollback_errors)
+                               + " : état mixte possible, réparer à la main "
+                                 "depuis la copie pre-restore")
+                else:
+                    detail += " ; retour arrière terminé sans échec signalé"
+                if cleanup_errors:
+                    detail += " ; nettoyage incomplet : " + ", ".join(cleanup_errors)
+                if isinstance(exc, (GuardError, OSError)):
+                    raise GuardError(detail) from exc
+                print(f"ERREUR {detail}", file=sys.stderr)
                 raise
-        finally:
-            for name, parent_fd, tmp, _ in staged:
-                try:
-                    os.unlink(tmp, dir_fd=parent_fd)
-                except OSError:
-                    pass
-                os.close(parent_fd)
+        except BaseException as exc:
+            cleanup_errors = cleanup_staged()
+            if cleanup_errors and isinstance(exc, (GuardError, OSError)):
+                raise GuardError(
+                    f"{exc} ; nettoyage incomplet : "
+                    + ", ".join(cleanup_errors)) from exc
+            raise
+        cleanup_errors = cleanup_staged()
+        if cleanup_errors:
+            raise GuardError("restauration faite mais nettoyage incomplet : "
+                             + ", ".join(cleanup_errors))
 
         _, _, drift = check_state(
             root, snap, root_fd=root_fd, snap_fd=snap_fd,
@@ -1115,7 +1390,7 @@ def cmd_restore(args) -> int:
         if drift:
             raise GuardError("dérive persistante après restauration : "
                              + ", ".join(n for n, _ in drift))
-        registry_at(store_fd, "restore",
+        _registry_best_effort(store_fd, "restore",
                     f"reference: {snap.name} pre-restore: {pre_name} "
                     f"files: {' '.join(manifest['files'])}")
         print("RÉSULTAT restauration conforme aux empreintes.")
@@ -1141,7 +1416,7 @@ def cmd_watch_once(args) -> int:
                 root_resolved=root_resolved, store_resolved=store_resolved,
                 snap_resolved=snap_resolved)
             if drift:
-                registry_at(store_fd, "watch-alert",
+                _registry_best_effort(store_fd, "watch-alert",
                             f"reference: {snap.name} "
                             f"drift: {', '.join(n for n, _ in drift)}")
                 noms = ", ".join(f"{n} ({s})" for n, s in drift)
@@ -1191,9 +1466,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        require_platform()
         return args.func(args)
     except GuardError as exc:
-        print(f"ERREUR {exc}", file=sys.stderr)
+        if getattr(args, "command", None) == "watch-once":
+            print(f"[{now_iso()}] ALERTE {exc}")
+        else:
+            print(f"ERREUR {exc}", file=sys.stderr)
         return EXIT_ERROR
     except BrokenPipeError:
         return EXIT_ERROR

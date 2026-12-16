@@ -64,7 +64,12 @@ c'est le dernier dossier daté contenant un `manifest.json` qui sert de
 référence. `watch-once` utilise toujours cette dernière référence, reste
 silencieux et sans journal si conforme, et journalise l'alerte si dérive.
 `verify` journalise chaque passage dans `registry.log` ; `diff` n'écrit
-rien. Ne jamais lancer `snapshot` sur un état suspect pour le préserver :
+rien dans le journal mais prend le même verrou du vault que les autres
+commandes. Limites à ne jamais sur-vendre : manifest non signé, référence
+non approuvée par le programme (le snapshot le plus récent fait foi,
+provenance auto-déclarée), restore non transactionnel complet (renommages
+atomiques par fichier, crash au milieu = état mixte possible, retour
+arrière best effort rapporté). Ne jamais lancer `snapshot` sur un état suspect pour le préserver :
 cela le promouvrait en référence approuvée. `restore` préserve déjà l'état
 suspect dans un dossier `pre-restore-*` sans manifest, qui n'est pas une
 référence restaurable par la commande.

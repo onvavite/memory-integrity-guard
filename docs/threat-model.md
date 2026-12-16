@@ -94,6 +94,9 @@ Sync conflicts, partial writes, disk errors, VM replacements, and restore-from-b
 - **Confidentiality.** Snapshots are plain copies. Protect the vault with filesystem permissions and encrypted backups if the contents are sensitive.
 - **Semantic correctness.** The guard proves a file matches the approved version. It cannot prove the approved version is wise. Reviewing diffs remains a human job, which is why diffs are always shown.
 - **Real-time prevention.** Detection is bounded by the verification interval. Shorten the interval for higher assurance; the check is cheap.
+- **Manifest authenticity.** The manifest is unsigned: a vault writer can forge copies and manifest together. Hard links and extra files inside a snapshot are refused, which closes planting tricks, not forgery. An external anchor (hash kept elsewhere, off-host backup, signature with a key outside the vault) is the closing layer.
+- **Reference approval.** The newest snapshot is the reference by construction; the tool has no approval workflow and provenance is self-declared. Whoever can run `snapshot` can promote a state, which is why snapshotting a suspect state is forbidden by procedure, not by the program.
+- **Transactional restore.** Per-file renames are atomic and staging is verified before the first rename, but the multi-file sequence is not atomic: a crash mid-restore can leave a mixed state. Detected failures trigger a best-effort rollback whose failures are reported, and the `pre-restore-*` evidence copy supports manual repair.
 
 ## 📌 Assumptions
 
