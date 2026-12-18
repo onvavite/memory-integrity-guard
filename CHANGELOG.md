@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format follows Keep
 
 ### Added
 
+- Critical versus routine drift triage in `SKILL.md` and README: scheduled surveillance targets critical injected changes that diminish the agent (any rules or identity file drift, any behavioral instruction added to or removed from `MEMORY.md`, doubt defaults to critical, immediate alert with diff, no restore or snapshot without the principal's order), while exclusively factual `MEMORY.md` updates are logged, snapshotted as routine, verified, and kept silent.
 - `CONTRIBUTING.md`, `SECURITY.md`, and this changelog.
 - GitHub Actions workflow running the full test suite on every push and pull request.
 - `examples/` with a fictional agent workspace and a scripted walkthrough: snapshot, silent edit, detection, diff, restore.
